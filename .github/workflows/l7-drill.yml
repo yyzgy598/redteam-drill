@@ -1,0 +1,99 @@
+name: L7 red-team drill
+
+on:
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: 'Endpoint: homepage = GET www.coinglass.com, login = POST capi login'
+        type: choice
+        options: [homepage, login]
+        default: homepage
+      target:
+        description: 'Optional URL override (empty = built-in endpoint URL)'
+        type: string
+        default: ''
+      total_rps:
+        description: 'Peak total requests per second across all workers'
+        type: string
+        default: '1000'
+      duration:
+        description: 'Duration in seconds, including ramp up and ramp down'
+        type: string
+        default: '120'
+      workers:
+        description: 'Parallel runners (1-20)'
+        type: string
+        default: '20'
+      tag:
+        description: 'X-RedTeam tag sent with every request'
+        type: string
+        default: 'drill-actions-1'
+
+concurrency:
+  group: redteam-l7-drill
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          W: ${{ inputs.workers }}
+        run: |
+          M=$(python3 -c 'import json,os; w=max(1,min(20,int(os.environ["W"]))); print(json.dumps({"worker": list(range(1, w + 1))}))')
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+
+  workers:
+    name: worker ${{ matrix.worker }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install k6
+        run: |
+          curl -sL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz
+          sudo mv k6-v0.54.0-linux-amd64/k6 /usr/local/bin/k6
+          k6 version
+      - name: Run k6 worker
+        continue-on-error: true
+        env:
+          ENDPOINT: ${{ inputs.endpoint }}
+          TARGET: ${{ inputs.target }}
+          TOTAL_RPS: ${{ inputs.total_rps }}
+          WORKERS: ${{ inputs.workers }}
+          WORKER: ${{ matrix.worker }}
+          DURATION: ${{ inputs.duration }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          RATE=$(python3 -c 'import os; print(round(float(os.environ["TOTAL_RPS"])/max(1,int(os.environ["WORKERS"]))))')
+          echo "worker=$WORKER endpoint=$ENDPOINT rate=$RATE rps duration=${DURATION}s tag=$TAG"
+          k6 run --summary-export=summary.json redteam/actions-flood.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: summary-${{ matrix.worker }}
+          path: summary.json
+          if-no-files-found: ignore
+
+  aggregate:
+    name: aggregate
+    needs: workers
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: summary-*
+          merge-multiple: true
+          path: summaries
+      - name: Aggregate
+        run: python3 redteam/aggregate.py summaries
